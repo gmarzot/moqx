@@ -22,6 +22,7 @@ using moxygen::ObjectStatus;
 class RecordingSink : public AnalyticsSink {
 public:
   void clientReport(ClientReport report) override { reports.push_back(std::move(report)); }
+  void sessionSamples(std::vector<SessionSample>) override {}
 
   std::vector<ClientReport> reports;
 };
@@ -293,6 +294,14 @@ TEST(ReportRequestTest, OnlyTheRequestIsDecoded) {
   request = findReportRequest(R"({"reportRequest":{"metricSets":["session"]}})");
   EXPECT_EQ(request.kind, Kind::Present);
   EXPECT_FALSE(request.interval.has_value());
+
+  // Without metricSets the client names no sets; with it, transport is either in or out.
+  request = findReportRequest(R"({"reportRequest":{"reportInterval":3000}})");
+  EXPECT_FALSE(request.transport.has_value());
+  request = findReportRequest(R"({"reportRequest":{"metricSets":["session","transport"]}})");
+  EXPECT_EQ(request.transport, std::optional<bool>(true));
+  request = findReportRequest(R"({"reportRequest":{"metricSets":["session"]}})");
+  EXPECT_EQ(request.transport, std::optional<bool>(false));
 
   request = findReportRequest(R"({"reportRequest":{"reportInterval":"soon"}})");
   EXPECT_EQ(request.kind, Kind::Present);

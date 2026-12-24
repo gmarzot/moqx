@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include <moxygen/MoQConsumers.h>
+#include <moxygen/MoQSession.h>
 #include <moxygen/Publisher.h>
 #include <moxygen/events/MoQExecutor.h>
 
@@ -28,6 +29,8 @@ std::string makeReporterId(std::string_view relayId);
 struct SessionReportSettings {
   std::string reporterId;
   std::chrono::milliseconds interval{2000};
+  // Reports carry the transport set too, unless the client asks for other sets.
+  bool full{false};
 };
 
 // Serves one client session's `.session/analytics`: the relay's reports about that session,
@@ -39,9 +42,7 @@ public:
   // this client's reports.
   SessionReports(
       const SessionReportSettings& settings,
-      moxygen::MoQExecutor* exec,
-      uint64_t sessionId,
-      uint64_t sessionUid,
+      moxygen::MoQSession& session,
       std::shared_ptr<ClientReportCollection> collection
   );
   ~SessionReports();
@@ -57,9 +58,8 @@ public:
 
 private:
   const SessionReportSettings& settings_;
-  moxygen::MoQExecutor* exec_;
-  const uint64_t sessionId_;
-  const uint64_t sessionUid_;
+  moxygen::MoQSession& session_;
+  const uint64_t startedAt_;
   std::shared_ptr<ClientReportCollection> collection_;
   // Shared with the session, which holds it as the subscription's handle.
   std::shared_ptr<ReportSubscription> subscription_;

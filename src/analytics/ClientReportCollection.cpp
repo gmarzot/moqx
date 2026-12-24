@@ -278,9 +278,11 @@ void ClientReportCollection::readRequest(std::string_view body) {
     break;
   case ReportRequest::Kind::Withdrawn:
     clientInterval_.reset();
+    clientTransport_.reset();
     break;
   case ReportRequest::Kind::Present:
     clientInterval_ = request.interval;
+    clientTransport_ = request.transport;
     break;
   }
 }

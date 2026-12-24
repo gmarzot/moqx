@@ -896,6 +896,10 @@ struct ParsedAnalyticsOtlpConfig {
       "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
       std::optional<std::string>>
       ca_cert;
+  rfl::Description<
+      "Compression of each POST's body: \"gzip\" or \"none\" (default: gzip)",
+      std::optional<std::string>>
+      compression;
 };
 
 struct ParsedAnalyticsConfig {
@@ -918,6 +922,20 @@ struct ParsedAnalyticsConfig {
       "Time between two reports to a client, in ms (default: 2000; at least 1000)",
       std::optional<uint32_t>>
       report_interval_ms;
+  rfl::Description<
+      "The sets in the relay's reports to a client that names none: \"minimal\" (the session "
+      "set) or \"full\" (also the transport set) (default: minimal)",
+      std::optional<std::string>>
+      sets;
+  rfl::Description<
+      "Export the relay's own Metric Reports: the relay, its tracks, and each client session "
+      "with its transport (default: false). Needs otlp.",
+      std::optional<bool>>
+      metric_reports;
+  rfl::Description<
+      "Time between two of the relay's Metric Reports, in ms (default: 5000; at least 1000)",
+      std::optional<uint32_t>>
+      stats_interval_ms;
   rfl::Description<
       "Where the relay sends what it collects",
       std::optional<ParsedAnalyticsOtlpConfig>>

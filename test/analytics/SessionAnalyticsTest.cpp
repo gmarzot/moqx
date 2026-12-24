@@ -39,7 +39,14 @@ public:
     reports.push_back(std::move(report));
   }
 
+  void sessionSamples(std::vector<analytics::SessionSample> batch) override {
+    for (auto& sample : batch) {
+      samples.push_back(std::move(sample));
+    }
+  }
+
   std::vector<analytics::ClientReport> reports;
+  std::vector<analytics::SessionSample> samples;
 };
 
 class RecordingHandle : public SubscriptionHandle {
@@ -701,6 +708,59 @@ TEST_P(SessionAnalyticsTest, TheRelayReportsNoFasterThanTheClientAsks) {
     settle();
   }
   EXPECT_LE(consumer->received->objects.size(), count + 2);
+}
+
+TEST_P(SessionAnalyticsTest, AClientSessionIsSampledUntilItEnds) {
+  context_.setSessionSampleSink(&sink_, kReportInterval);
+  connect(/*clientServes=*/false);
+  if (!requestStreams()) {
+    for (int i = 0; i < 4; ++i) {
+      settle();
+    }
+    EXPECT_TRUE(sink_.samples.empty());
+    return;
+  }
+  ASSERT_TRUE(loopUntil([&] { return sink_.samples.size() >= 2; }));
+  const auto& first = sink_.samples[0];
+  EXPECT_EQ(first.sessionId, server_->sessionId().value);
+  EXPECT_EQ(first.sessionUid, server_->mlogSessionId());
+  EXPECT_EQ(first.draft, getDraftMajorVersion(GetParam()));
+  EXPECT_EQ(first.state, analytics::SessionSample::State::Established);
+  EXPECT_GT(first.startedAt, 0u);
+  EXPECT_GE(first.timestamp, first.startedAt);
+  // The in-memory transport measures nothing.
+  EXPECT_FALSE(first.transport.has_value());
+
+  server_->goaway(Goaway{});
+  ASSERT_TRUE(loopUntil([&] {
+    return sink_.samples.back().state == analytics::SessionSample::State::Draining;
+  }));
+
+  context_.onSessionEnd(server_);
+  EXPECT_EQ(sink_.samples.back().state, analytics::SessionSample::State::Closed);
+  const auto count = sink_.samples.size();
+  for (int i = 0; i < 4; ++i) {
+    settle();
+  }
+  EXPECT_EQ(sink_.samples.size(), count);
+}
+
+TEST_P(SessionAnalyticsTest, WithFullSetsAReportStillHasNoTransportSetWithoutFigures) {
+  if (!requestStreams()) {
+    GTEST_SKIP() << "draft 16 has no session-level tracks";
+  }
+  context_.setSessionReports(
+      {.reporterId = "edge-1.0a1b2c3d", .interval = kReportInterval, .full = true}
+  );
+  connect(/*clientServes=*/false);
+  auto consumer = std::make_shared<ReceivingConsumer>();
+  ASSERT_TRUE(subscribeToReports(consumer).hasValue());
+  const auto& objects = consumer->received->objects;
+  ASSERT_TRUE(loopUntil([&] { return !objects.empty(); }));
+
+  // What the relay cannot measure is absent.
+  ASSERT_EQ(objects[0].report["sets"].size(), 1u);
+  EXPECT_EQ(objects[0].report["sets"][0].count("transportId"), 0u);
 }
 
 TEST(ReporterIdTest, TheRelayNameIsSanitizedAndGetsARandomSuffix) {

@@ -663,6 +663,39 @@
                         }
                     ]
                 },
+                "sets": {
+                    "description": "The sets in the relay's reports to a client that names none: \"minimal\" (the session set) or \"full\" (also the transport set) (default: minimal)",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "metric_reports": {
+                    "description": "Export the relay's own Metric Reports: the relay, its tracks, and each client session with its transport (default: false). Needs otlp.",
+                    "anyOf": [
+                        {
+                            "type": "boolean"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "stats_interval_ms": {
+                    "description": "Time between two of the relay's Metric Reports, in ms (default: 5000; at least 1000)",
+                    "anyOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
                 "otlp": {
                     "description": "Where the relay sends what it collects",
                     "anyOf": [
@@ -722,6 +755,17 @@
                 },
                 "ca_cert": {
                     "description": "PEM CA bundle that verifies an https:// endpoint instead of the system trust store",
+                    "anyOf": [
+                        {
+                            "type": "string"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "compression": {
+                    "description": "Compression of each POST's body: \"gzip\" or \"none\" (default: gzip)",
                     "anyOf": [
                         {
                             "type": "string"

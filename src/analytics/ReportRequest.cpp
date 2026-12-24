@@ -84,6 +84,14 @@ ReportRequest findReportRequest(std::string_view report) {
         static_cast<int64_t>(std::min(interval->asDouble(), 24.0 * 60 * 60 * 1000))
     );
   }
+  if (const auto* sets = map.get_ptr("metricSets"); sets && sets->isArray()) {
+    request.transport = false;
+    for (const auto& set : *sets) {
+      if (set.isString() && set.getString() == "transport") {
+        request.transport = true;
+      }
+    }
+  }
   return request;
 }
 

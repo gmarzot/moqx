@@ -170,6 +170,9 @@ logging:                    # Logging configuration (optional)
 # analytics:                  # Analytics the relay collects and exports itself (optional)
 #   serve: true               # Serve the relay's reports about each session on .session/analytics (default: false)
 #   report_interval_ms: 2000  # Time between two reports to a client (default: 2000; at least 1000)
+#   sets: minimal             # Sets in the reports to clients: minimal (session) or full (also transport)
+#   metric_reports: true      # Export the relay's own Metric Reports (default: false); needs otlp
+#   stats_interval_ms: 5000   # Time between two Metric Reports (default: 5000; at least 1000)
 #   collect: publish          # Collect draft 18+ clients' .session/analytics reports: publish, subscribe
 #                             # or publish-then-subscribe (default: off); the publish modes need serve
 #   client_sets: [session, transport, playback]   # Sets asked of clients (default: every client set)
@@ -178,6 +181,7 @@ logging:                    # Logging configuration (optional)
 #     endpoint: http://otel-collector:4318/v1/logs
 #     timeout_ms: 5000        # Time limit for one POST (default: 5000)
 #     headers: { authorization: "Bearer <token>" }
+#     compression: gzip       # gzip or none (default: gzip)
 #     # ca_cert: /etc/moqx/collector-ca.pem   # For an https:// endpoint only (default: system trust store)
 
 # relay_id: "my-relay-1"     # Relay identity (optional; random hex string generated if absent)

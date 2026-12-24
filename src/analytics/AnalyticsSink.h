@@ -9,6 +9,9 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "analytics/MetricReports.h"
 
 namespace openmoq::moqx::analytics {
 
@@ -28,6 +31,9 @@ public:
   virtual ~AnalyticsSink() = default;
 
   virtual void clientReport(ClientReport report) = 0;
+
+  // The latest figures of some sessions. A sample with the state closed is a session's last.
+  virtual void sessionSamples(std::vector<SessionSample> samples) = 0;
 };
 
 } // namespace openmoq::moqx::analytics

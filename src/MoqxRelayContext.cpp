@@ -603,6 +603,7 @@ void MoqxRelayContext::onSessionEnd(std::shared_ptr<MoQSession> session) {
   XDCHECK(onExecutor(session->getExecutor())) << "teardown off the session's executor";
   MoqxRelaySession::stopClientReports(*session);
   MoqxRelaySession::stopSessionReports(*session);
+  MoqxRelaySession::removeFromSampler(*session);
   // The relay chosen at SETUP, not a fresh match: a service added since may match now.
   if (auto relay = MoqxRelaySession::takeRelay(*session)) {
     // Only a MoqxRelaySession has a relay.
@@ -712,13 +713,9 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
     );
   }
   if (analyticsClient && sessionReports_) {
-    sessionReports = accepted->setSessionReports(std::make_unique<analytics::SessionReports>(
-        *sessionReports_,
-        session->getExecutor(),
-        session->sessionId().value,
-        session->mlogSessionId(),
-        clientReports
-    ));
+    sessionReports = accepted->setSessionReports(
+        std::make_unique<analytics::SessionReports>(*sessionReports_, *session, clientReports)
+    );
   }
   // Session-level tracks stop here, after authorization and before the relay.
   std::shared_ptr<Publisher> pub = std::make_shared<analytics::SessionTrackPublisherFilter>(
@@ -771,6 +768,11 @@ folly::Expected<folly::Unit, SessionCloseErrorCode> MoqxRelayContext::authorizeS
   if (clientReports) {
     accepted->setClientReports(clientReports);
     clientReports->start(*session);
+  }
+  if (analyticsClient && sessionSampleSink_) {
+    accepted->setSessionSampler(
+        &analytics::SessionSampler::on(*session->getExecutor(), *sessionSampleSink_, statsInterval_)
+    );
   }
   return folly::unit;
 }

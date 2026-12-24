@@ -7,6 +7,7 @@
 #include "MoqxRelaySession.h"
 
 #include "analytics/ClientReportCollection.h"
+#include "analytics/SessionSampler.h"
 #include "logging/access/AccessLogSessionContext.h"
 
 namespace openmoq::moqx {
@@ -31,6 +32,18 @@ void MoqxRelaySession::stopSessionReports(moxygen::MoQSession& session) {
   }
 }
 
+void MoqxRelaySession::setSessionSampler(analytics::SessionSampler* sampler) {
+  sampler_ = sampler;
+  sampler_->add(*this);
+}
+
+void MoqxRelaySession::removeFromSampler(moxygen::MoQSession& session) {
+  auto* accepted = dynamic_cast<MoqxRelaySession*>(&session);
+  if (accepted && accepted->sampler_) {
+    std::exchange(accepted->sampler_, nullptr)->remove(session);
+  }
+}
+
 void MoqxRelaySession::goaway(moxygen::Goaway goaway) {
   if (accessLogContext_) {
     accessLogContext_
@@ -38,6 +51,9 @@ void MoqxRelaySession::goaway(moxygen::Goaway goaway) {
           record.dir = logging::AccessLogDir::Tx;
           record.goawayUri = goaway.newSessionUri;
         });
+  }
+  if (sampler_) {
+    sampler_->draining(*this);
   }
   // First, so that the last report withdraws the relay's request.
   if (clientReports_) {

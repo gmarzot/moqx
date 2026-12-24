@@ -90,6 +90,8 @@ public:
   std::string_view relayRequest() const;
   // The interval the client asked the relay to report at, when it asked.
   std::optional<std::chrono::milliseconds> clientInterval() const { return clientInterval_; }
+  // Whether the client asked for the transport set, when it named the sets it wants.
+  std::optional<bool> clientWantsTransport() const { return clientTransport_; }
 
   // Reports dropped over the size cap, and over the rate cap.
   uint64_t dropped() const { return dropped_; }
@@ -145,6 +147,7 @@ private:
   std::string publishRequest_;
   std::string subscribeRequest_;
   std::optional<std::chrono::milliseconds> clientInterval_;
+  std::optional<bool> clientTransport_;
   bool subscribing_{false};
   // The client refused or ended the relay's SUBSCRIBE: it is not asked again.
   bool subscribeEnded_{false};

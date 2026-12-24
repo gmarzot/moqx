@@ -12,11 +12,13 @@
 #include <fmt/format.h>
 #include <folly/Random.h>
 #include <folly/io/IOBuf.h>
+#include <folly/io/IOBufQueue.h>
 #include <moxygen/MoQTrackStats.h>
 #include <quic/common/events/QuicTimer.h>
 
-#include "SessionUidExtension.h"
+#include "admin/JsonWriter.h"
 #include "analytics/ClientReportCollection.h"
+#include "analytics/SessionSampler.h"
 
 namespace openmoq::moqx::analytics {
 
@@ -24,13 +26,6 @@ namespace {
 
 // The lowest, so that reports go after media.
 constexpr moxygen::Priority kReportPriority = 255;
-
-uint64_t nowMs() {
-  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::system_clock::now().time_since_epoch()
-  )
-                      .count());
-}
 
 } // namespace
 
@@ -52,14 +47,13 @@ public:
       bool forward,
       std::shared_ptr<moxygen::TrackConsumer> consumer,
       const SessionReportSettings& settings,
-      moxygen::MoQExecutor* exec,
-      uint64_t sessionId,
-      uint64_t sessionUid,
+      moxygen::MoQSession& session,
+      uint64_t startedAt,
       std::shared_ptr<ClientReportCollection> collection
   )
       : moxygen::SubscriptionHandle(std::move(ok)), consumer_(std::move(consumer)),
-        settings_(settings), exec_(exec), sessionId_(sessionId), sessionUid_(sessionUid),
-        collection_(std::move(collection)), paused_(!forward) {}
+        settings_(settings), session_(&session), exec_(session.getExecutor()),
+        startedAt_(startedAt), collection_(std::move(collection)), paused_(!forward) {}
 
   ~ReportSubscription() override { cancelTimerCallback(); }
 
@@ -88,7 +82,7 @@ public:
     if (ended_) {
       return;
     }
-    sendReport("draining");
+    sendReport(SessionSample::State::Draining);
     closeGroup();
     consumer_->publishDone(moxygen::PublishDone{
         subscribeOk().requestID,
@@ -104,7 +98,7 @@ private:
     if (ended_) {
       return;
     }
-    sendReport("established");
+    sendReport(SessionSample::State::Established);
     // The second report comes within one interval, which spreads the sessions that subscribed
     // together; the rest are one interval apart.
     // A client may ask for a longer interval, never a shorter one.
@@ -119,8 +113,8 @@ private:
 
   void callbackCanceled() noexcept override {}
 
-  void sendReport(std::string_view state) {
-    if (paused_ || !consumer_) {
+  void sendReport(SessionSample::State state) {
+    if (paused_ || !consumer_ || !session_) {
       return;
     }
     // One unsent report at a time: a client that is not reading gets no backlog.
@@ -128,24 +122,35 @@ private:
         stats && stats->bytesWaitingForCredit() > 0) {
       return;
     }
-    const uint64_t now = nowMs();
     std::string request;
+    bool transport = settings_.full;
     if (collection_) {
       if (const auto asked = collection_->relayRequest(); !asked.empty()) {
         request = fmt::format(R"(,"reportRequest":{})", asked);
       }
+      transport = collection_->clientWantsTransport().value_or(transport);
+    }
+    auto sample = sampleSession(*session_, startedAt_, state);
+    if (!transport) {
+      // The session set alone carries the state and the session UID only.
+      sample.transport.reset();
+      sample.startedAt = 0;
+    }
+    const uint64_t now = sample.timestamp;
+    folly::IOBufQueue sets;
+    folly::io::QueueAppender app(&sets, 512);
+    admin::JsonWriter w(app);
+    writeSessionSet(w, sample, sample.transport.has_value());
+    if (sample.transport) {
+      writeTransportSet(w, sample);
     }
     auto body = fmt::format(
         R"({{"version":"draft-00","reporter":{{"id":"{}","relay":true}},"generatedAt":{},)"
-        R"("sequence":{},"sets":[{{"type":"session","id":"session:{}","timestamp":{},)"
-        R"("state":"{}","sessionUid":"{}"}}]{}}})",
+        R"("sequence":{},"sets":[{}]{}}})",
         settings_.reporterId,
         now,
         sequence_++,
-        sessionId_,
-        now,
-        state,
-        sessionUidText(sessionUid_),
+        sets.move()->to<std::string>(),
         request
     );
     if (!stream_) {
@@ -179,13 +184,15 @@ private:
       stream->reset(moxygen::ResetStreamErrorCode::CANCELLED);
     }
     consumer_.reset();
+    session_ = nullptr;
   }
 
   std::shared_ptr<moxygen::TrackConsumer> consumer_;
   const SessionReportSettings& settings_;
+  // Cleared when the subscription ends: the handle can outlive the session's use of it.
+  moxygen::MoQSession* session_;
   moxygen::MoQExecutor* exec_;
-  const uint64_t sessionId_;
-  const uint64_t sessionUid_;
+  const uint64_t startedAt_;
   std::shared_ptr<ClientReportCollection> collection_;
   std::shared_ptr<moxygen::SubgroupConsumer> stream_;
   uint64_t lastGroup_{0};
@@ -199,15 +206,16 @@ private:
 
 SessionReports::SessionReports(
     const SessionReportSettings& settings,
-    moxygen::MoQExecutor* exec,
-    uint64_t sessionId,
-    uint64_t sessionUid,
+    moxygen::MoQSession& session,
     std::shared_ptr<ClientReportCollection> collection
 )
-    : settings_(settings), exec_(exec), sessionId_(sessionId), sessionUid_(sessionUid),
-      collection_(std::move(collection)) {}
+    : settings_(settings), session_(session),
+      startedAt_(unixMillis(std::chrono::system_clock::now())), collection_(std::move(collection)) {
+}
 
-SessionReports::~SessionReports() = default;
+SessionReports::~SessionReports() {
+  stop();
+}
 
 moxygen::Publisher::SubscribeResult SessionReports::subscribe(
     moxygen::SubscribeRequest sub,
@@ -238,9 +246,8 @@ moxygen::Publisher::SubscribeResult SessionReports::subscribe(
       sub.forward,
       std::move(consumer),
       settings_,
-      exec_,
-      sessionId_,
-      sessionUid_,
+      session_,
+      startedAt_,
       collection_
   );
   subscription_->start();

@@ -14,6 +14,7 @@
 #include "UpstreamProvider.h"
 #include "analytics/ClientReportCollection.h"
 #include "analytics/SessionReports.h"
+#include "analytics/SessionSampler.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
 #include "fabric/FabricStatus.h"
@@ -262,6 +263,13 @@ public:
     clientReportSettings_ = std::move(settings);
   }
 
+  // Samples each client session on draft 18 or later into sink every interval. The sink must
+  // outlive every session. Must run before any listener accepts sessions.
+  void setSessionSampleSink(analytics::AnalyticsSink* sink, std::chrono::milliseconds interval) {
+    sessionSampleSink_ = sink;
+    statsInterval_ = interval;
+  }
+
   // Serves `.session/analytics` to each client on draft 18 or later. Must run before any listener
   // accepts sessions.
   void setSessionReports(analytics::SessionReportSettings settings) {
@@ -399,6 +407,8 @@ private:
   // Null when the relay does not collect clients' reports.
   analytics::AnalyticsSink* clientReportSink_{nullptr};
   analytics::ClientReportSettings clientReportSettings_;
+  analytics::AnalyticsSink* sessionSampleSink_{nullptr};
+  std::chrono::milliseconds statsInterval_{5000};
   // Unset when the relay does not serve `.session/analytics`.
   std::optional<analytics::SessionReportSettings> sessionReports_;
 };

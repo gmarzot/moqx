@@ -25,6 +25,8 @@
 
 #include <fmt/format.h>
 #include <folly/String.h>
+#include <zlib.h>
+
 #include <folly/json/json.h>
 #include <folly/ssl/OpenSSLCertUtils.h>
 #include <gtest/gtest.h>
@@ -36,6 +38,25 @@
 namespace openmoq::moqx::logging::test {
 
 // A scripted response. A hung response does not answer until the client closes.
+inline std::string gunzip(const std::string& data) {
+  z_stream stream{};
+  EXPECT_EQ(inflateInit2(&stream, 15 + 16), Z_OK);
+  stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
+  stream.avail_in = static_cast<uInt>(data.size());
+  std::string out;
+  char chunk[16384];
+  int result = Z_OK;
+  while (result == Z_OK) {
+    stream.next_out = reinterpret_cast<Bytef*>(chunk);
+    stream.avail_out = sizeof(chunk);
+    result = inflate(&stream, Z_NO_FLUSH);
+    out.append(chunk, sizeof(chunk) - stream.avail_out);
+  }
+  EXPECT_EQ(result, Z_STREAM_END);
+  inflateEnd(&stream);
+  return out;
+}
+
 struct Reply {
   int status{200};
   std::string headers;
@@ -336,7 +357,11 @@ private:
     Reply reply;
     {
       std::lock_guard g(mutex_);
-      requests_.push_back(folly::parseJson(data.substr(headerEnd + 4, contentLength)));
+      auto body = data.substr(headerEnd + 4, contentLength);
+      if (headers["content-encoding"] == "gzip") {
+        body = gunzip(body);
+      }
+      requests_.push_back(folly::parseJson(body));
       requestHeaders_.push_back(std::move(headers));
       if (!script_.empty()) {
         reply = std::move(script_.front());

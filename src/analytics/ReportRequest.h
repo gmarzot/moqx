@@ -26,6 +26,8 @@ struct ReportRequest {
   Kind kind{Kind::Absent};
   // `reportInterval`, when the request has one.
   std::optional<std::chrono::milliseconds> interval;
+  // Whether `metricSets` names `transport`, when the request has `metricSets`.
+  std::optional<bool> transport;
 };
 
 // Reads the `reportRequest` of a report without parsing the rest of it: only the value after

@@ -41,6 +41,7 @@
 #include <thread>
 #include <utility>
 
+#include <fmt/format.h>
 #include <folly/ScopeGuard.h>
 #include <folly/executors/IOThreadPoolExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
@@ -136,6 +137,48 @@ private:
 };
 
 } // namespace
+
+// Reads the relay-wide figures for a Metric Report: the counters /metrics serves, and the
+// tracks /metrics/track serves, up to trackLimit.
+static std::function<folly::coro::Task<analytics::RelaySample>()> relaySampler(
+    std::shared_ptr<stats::StatsRegistry> registry,
+    std::shared_ptr<MoqxRelayContext> context,
+    size_t trackLimit
+) {
+  return [registry = std::move(registry), context = std::move(context), trackLimit](
+         ) -> folly::coro::Task<analytics::RelaySample> {
+    // Copies, because the closure may not outlive a suspension.
+    auto stats = registry;
+    auto relays = context;
+    const auto limit = trackLimit;
+    analytics::RelaySample sample;
+    const auto snapshot = co_await stats->aggregateAsync();
+    sample.sessions = snapshot.moqActiveSessions;
+    sample.subscriptions = snapshot.pubActiveSubscriptions;
+    sample.publishers = snapshot.subActivePublishers;
+    sample.bytesReceived = snapshot.quicBytesRead;
+    sample.bytesSent = snapshot.quicBytesWritten;
+    analytics::sampleProcess(sample);
+    if (relays->ready()) {
+      auto tracks = co_await relays
+                        ->aggregateTrackMetrics({}, moxygen::TrackNamespace{}, std::nullopt, limit);
+      sample.tracks = tracks.matched;
+      sample.trackSamples.reserve(tracks.tracks.size());
+      for (auto& track : tracks.tracks) {
+        sample.trackSamples.push_back(analytics::TrackSample{
+            .trackNamespace = std::move(track.ftn.trackNamespace.trackNamespace),
+            .trackName = std::move(track.ftn.trackName),
+            .subscribers = track.counters.subscribers,
+            .objectsReceived = track.counters.received.objects,
+            .bytesReceived = track.counters.received.bytes,
+            .objectsSent = track.counters.sent.objects,
+            .bytesSent = track.counters.sent.bytes,
+        });
+      }
+    }
+    co_return sample;
+  };
+}
 
 int main(int argc, char* argv[]) {
   SignalHandler::ignoreUntilHandled();
@@ -277,10 +320,21 @@ int main(int argc, char* argv[]) {
   }
   context->setAccessLog(accessLog);
 
+  // === 6a. Stats registry ===
+  auto statsRegistry = std::make_shared<stats::StatsRegistry>();
+
+  // One reporter ID for the reports to clients and the exported ones.
+  const analytics::ReporterInfo reporter{
+      .reporterId = analytics::makeReporterId(config.relayID),
+      .name = config.relayID,
+      .software = fmt::format("moqx {}", kVersion),
+      .startedAt = analytics::unixMillis(std::chrono::system_clock::now()),
+  };
   if (config.analytics && config.analytics->serve) {
     context->setSessionReports({
-        .reporterId = analytics::makeReporterId(config.relayID),
+        .reporterId = reporter.reporterId,
         .interval = std::chrono::milliseconds(config.analytics->reportIntervalMs),
+        .full = config.analytics->fullSets,
     });
   }
 
@@ -295,6 +349,8 @@ int main(int argc, char* argv[]) {
     }
     XCHECK(evbManager->getExistingEventBase() == &evb);
     const auto& otlp = *config.analytics->otlp;
+    // As many relay-track sets as /metrics/track returns at most.
+    const size_t trackSetLimit = config.admin ? config.admin->trackMetricsMaxLimit : 1000;
     logging::OtlpEnvelope envelope{
         .relayId = config.relayID,
         .bootId = logging::bootId(),
@@ -315,9 +371,15 @@ int main(int argc, char* argv[]) {
                     .timeout = std::chrono::milliseconds(otlp.timeoutMs),
                     .headers = otlp.headers,
                     .caCert = otlp.caCertFile,
+                    .gzip = otlp.gzip,
                 },
             .envelope = std::move(envelope),
             .sessionUid = config.analytics->sessionUid,
+            .reporter = reporter,
+            .statsInterval = std::chrono::milliseconds(config.analytics->statsIntervalMs),
+            .relaySampler = config.analytics->metricReports
+                                ? relaySampler(statsRegistry, context, trackSetLimit)
+                                : nullptr,
         }
     );
     if (made.hasError()) {
@@ -325,6 +387,12 @@ int main(int argc, char* argv[]) {
       return 1;
     }
     analyticsCollector = std::move(*made);
+    if (config.analytics->metricReports) {
+      context->setSessionSampleSink(
+          analyticsCollector.get(),
+          std::chrono::milliseconds(config.analytics->statsIntervalMs)
+      );
+    }
     using Collect = cfg::AnalyticsConfig::Collect;
     using Mode = analytics::ClientReportSettings::Mode;
     if (config.analytics->collect != Collect::Off) {
@@ -341,9 +409,6 @@ int main(int argc, char* argv[]) {
       );
     }
   }
-
-  // === 6a. Stats registry ===
-  auto statsRegistry = std::make_shared<stats::StatsRegistry>();
 
   std::vector<std::shared_ptr<moxygen::MoQServerBase>> servers;
   std::vector<reload::CertificateListener> certificateListeners;
@@ -436,6 +501,11 @@ int main(int argc, char* argv[]) {
     }
   }
 
+  // After the servers, so that every stats collector is registered.
+  if (analyticsCollector && exitCode == 0 && !servers.empty()) {
+    analyticsCollector->startMetricReports();
+  }
+
   // A reload needs the I/O views and upstreams set up above. Without them, refuse every request.
   if (exitCode == 0 && !servers.empty()) {
     signalHandler.setReloader(reloader.get());
@@ -495,6 +565,14 @@ int main(int argc, char* argv[]) {
   // Before the context stops: a run in flight uses it.
   reloader->drain();
   signalHandler.setReloader(nullptr);
+
+  // While the I/O threads that a sample reads still run.
+  if (analyticsCollector) {
+    folly::coro::co_withExecutor(&evb, analyticsCollector->stopMetricReports())
+        .start()
+        .via(&evb)
+        .getVia(&evb);
+  }
 
   // === 9. Stop accepting new connections ===
   accessLog->beginShutdown();

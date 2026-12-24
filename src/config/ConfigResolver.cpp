@@ -2215,6 +2215,18 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
     analytics.serve = parsedAnalytics->serve.value().value_or(false);
     analytics.reportIntervalMs =
         parsedAnalytics->report_interval_ms.value().value_or(analytics.reportIntervalMs);
+    const auto sets = parsedAnalytics->sets.value().value_or("minimal");
+    if (sets == "full") {
+      analytics.fullSets = true;
+    } else if (sets != "minimal") {
+      errors.push_back("analytics.sets must be \"minimal\" or \"full\"");
+    }
+    analytics.metricReports = parsedAnalytics->metric_reports.value().value_or(false);
+    analytics.statsIntervalMs =
+        parsedAnalytics->stats_interval_ms.value().value_or(analytics.statsIntervalMs);
+    if (analytics.statsIntervalMs < 1000) {
+      errors.push_back("analytics.stats_interval_ms must be >= 1000");
+    }
     if (analytics.reportIntervalMs < 1000) {
       errors.push_back("analytics.report_interval_ms must be >= 1000");
     }
@@ -2248,9 +2260,19 @@ folly::Expected<ResolvedConfig, std::string> resolveConfig(const ParsedConfig& c
       output.timeoutMs = otlp->timeout_ms.value().value_or(output.timeoutMs);
       output.headers = otlp->headers.value().value_or(std::map<std::string, std::string>{});
       output.caCertFile = otlp->ca_cert.value().value_or("");
+      const auto compression = otlp->compression.value().value_or("gzip");
+      if (compression == "none") {
+        output.gzip = false;
+      } else if (compression != "gzip") {
+        errors.push_back(label + ": otlp.compression must be \"gzip\" or \"none\"");
+      }
       analytics.otlp = std::move(output);
     } else if (analytics.collect != AnalyticsConfig::Collect::Off) {
       errors.push_back("analytics.collect needs analytics.otlp: the reports have nowhere to go");
+    } else if (analytics.metricReports) {
+      errors.push_back(
+          "analytics.metric_reports needs analytics.otlp: the reports have nowhere to go"
+      );
     }
     analyticsConfig = std::move(analytics);
   }

@@ -45,6 +45,8 @@ struct OtlpExporterOptions {
   // for one. Set both or neither.
   std::string clientCert;
   std::string clientKey;
+  // Sends each POST's body gzip-compressed.
+  bool gzip{false};
   // How long exports fail before the exporter logs a warning.
   std::chrono::milliseconds warnAfter{60000};
 };
@@ -173,6 +175,9 @@ private:
   // Made by the first send whose name lookup succeeds. The pool reconnects to that address.
   std::unique_ptr<proxygen::coro::HTTPCoroSessionPool> pool_;
 };
+
+// data as one gzip member.
+std::string gzip(std::string_view data);
 
 // Proto3 JSON encodings that a LogRecord uses.
 std::string otlpUnixNanos(std::chrono::system_clock::time_point time);

@@ -104,6 +104,7 @@ moqx_add_gtest(moqx_relay_test
     SessionUidTest.cpp
     ConfigReloaderTest.cpp
     analytics/ClientReportCollectionTest.cpp
+    analytics/MetricReportsTest.cpp
     analytics/SessionAnalyticsTest.cpp
   LIBS moqx_test_fixture moqx_config_loader moqx_test_main
 )
