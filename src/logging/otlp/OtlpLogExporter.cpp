@@ -11,6 +11,8 @@
 #include <algorithm>
 
 #include <fmt/format.h>
+#include <zlib.h>
+
 #include <folly/Conv.h>
 #include <folly/IPAddress.h>
 #include <folly/Unicode.h>
@@ -208,6 +210,27 @@ OtlpLogExporter::OtlpLogExporter(
       options_(std::move(options)), caCerts_(std::move(caCerts)) {}
 
 OtlpLogExporter::~OtlpLogExporter() = default;
+
+std::string gzip(std::string_view data) {
+  z_stream stream{};
+  // 15 window bits, plus 16 for a gzip header and trailer.
+  if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) !=
+      Z_OK) {
+    throw std::runtime_error("cannot start gzip");
+  }
+  std::string out(deflateBound(&stream, data.size()), '\0');
+  stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
+  stream.avail_in = static_cast<uInt>(data.size());
+  stream.next_out = reinterpret_cast<Bytef*>(out.data());
+  stream.avail_out = static_cast<uInt>(out.size());
+  const int result = deflate(&stream, Z_FINISH);
+  out.resize(stream.total_out);
+  deflateEnd(&stream);
+  if (result != Z_STREAM_END) {
+    throw std::runtime_error("gzip failed");
+  }
+  return out;
+}
 
 void OtlpLogExporter::setEnvelope(const OtlpEnvelope& envelope) {
   folly::IOBufQueue queue;
@@ -464,6 +487,10 @@ folly::coro::Task<OtlpLogExporter::Response> OtlpLogExporter::post(std::string b
       options_.headers.end()
   );
   headers.emplace("Content-Type", "application/json");
+  if (options_.gzip) {
+    body = gzip(body);
+    headers.emplace("Content-Encoding", "gzip");
+  }
   std::optional<std::string> requestBody(std::move(body));
   co_await proxygen::coro::HTTPClient::request(
       std::move(session.session),

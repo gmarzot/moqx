@@ -26,7 +26,8 @@ class AccessLogSessionContext;
 }
 namespace analytics {
 class ClientReportCollection;
-}
+class SessionSampler;
+} // namespace analytics
 
 // A session accepted on one of the relay's listeners. Carries the listener's name and, once SETUP
 // succeeds, the relay of the service it was bound to.
@@ -102,6 +103,11 @@ public:
   analytics::SessionReports* setSessionReports(std::unique_ptr<analytics::SessionReports> reports);
   static void stopSessionReports(moxygen::MoQSession& session);
 
+  // The sampler of the session's thread, which reads the session until removeFromSampler().
+  // Call on the session's executor.
+  void setSessionSampler(analytics::SessionSampler* sampler);
+  static void removeFromSampler(moxygen::MoQSession& session);
+
   // Writes the GOAWAY to the access log and ends the analytics track in both directions, which
   // would hold the session open, then sends the GOAWAY.
   void goaway(moxygen::Goaway goaway) override;
@@ -114,6 +120,8 @@ private:
   // Shared with the session's subscription state, which holds it as the track's consumer.
   std::shared_ptr<analytics::ClientReportCollection> clientReports_;
   std::unique_ptr<analytics::SessionReports> sessionReports_;
+  // Lives with the session's thread.
+  analytics::SessionSampler* sampler_{nullptr};
 };
 
 } // namespace openmoq::moqx

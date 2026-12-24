@@ -96,6 +96,7 @@ AnalyticsCollector::AnalyticsCollector(
     : evb_(evb), options_(std::move(options)), exporter_(std::move(exporter)) {}
 
 AnalyticsCollector::~AnalyticsCollector() {
+  XCHECK(!reporting_) << "stopMetricReports() must finish before the collector is destroyed";
   XCHECK(!sending_) << "shutdown() must finish before the collector is destroyed";
 }
 
@@ -135,6 +136,115 @@ std::string AnalyticsCollector::encode(const ClientReport& report) const {
   w.endArray();
   w.endObject();
   return toString(queue);
+}
+
+std::string AnalyticsCollector::encode(const MetricReportPart& part, uint64_t generatedAt) const {
+  folly::IOBufQueue queue;
+  folly::io::QueueAppender app(&queue, part.body.size() + 512);
+  admin::JsonWriter w(app);
+  w.beginObject();
+  writeRecordHead(
+      w,
+      std::chrono::system_clock::time_point(std::chrono::milliseconds(generatedAt)),
+      9,
+      "INFO",
+      kMetricReportEvent
+  );
+  writeBody(w, part.body);
+  w.key("attributes");
+  w.beginArray();
+  logging::writeOtlpStringAttribute(w, "reporter.id", options_.reporter.reporterId);
+  w.beginObject();
+  w.field("key", std::string_view("report.relay"));
+  w.key("value");
+  w.beginObject();
+  w.field("boolValue", true);
+  w.endObject();
+  w.endObject();
+  logging::writeOtlpStringAttribute(w, "report.version", "draft-00");
+  logging::writeOtlpIntAttribute(w, "report.sequence", int64_t(part.sequence));
+  logging::writeOtlpIntAttribute(w, "report.part", int64_t(part.part));
+  logging::writeOtlpIntAttribute(w, "report.parts", int64_t(part.parts));
+  w.endArray();
+  w.endObject();
+  return toString(queue);
+}
+
+void AnalyticsCollector::sessionSamples(std::vector<SessionSample> samples) {
+  evb_.runInEventBaseThread([this, samples = std::move(samples)]() mutable {
+    if (!reporting_) {
+      return;
+    }
+    for (auto& sample : samples) {
+      sessions_[sample.sessionId] = std::move(sample);
+    }
+  });
+}
+
+void AnalyticsCollector::startMetricReports() {
+  if (!options_.relaySampler || reporting_) {
+    return;
+  }
+  reporting_ = true;
+  reportingDone_.reset();
+  folly::coro::co_withExecutor(&evb_, metricReportLoop()).start();
+}
+
+folly::coro::Task<void> AnalyticsCollector::stopMetricReports() {
+  if (!reporting_) {
+    co_return;
+  }
+  reportingStop_.requestCancellation();
+  co_await reportingDone_;
+}
+
+folly::coro::Task<void> AnalyticsCollector::metricReportLoop() {
+  SCOPE_EXIT {
+    reporting_ = false;
+    sessions_.clear();
+    reportingDone_.post();
+  };
+  const auto stop = reportingStop_.getToken();
+  std::optional<std::chrono::system_clock::time_point> boundary;
+  while (!stop.isCancellationRequested()) {
+    const auto wait = waitForNextMultiple(boundary, options_.statsInterval);
+    auto sleep = folly::coro::co_withCancellation(stop, folly::coro::sleep(wait));
+    co_await folly::coro::co_awaitTry(std::move(sleep));
+    if (stop.isCancellationRequested()) {
+      break;
+    }
+    auto sampler = options_.relaySampler();
+    auto relay = co_await folly::coro::co_awaitTry(std::move(sampler));
+    if (relay.hasValue()) {
+      reportSample(std::move(*relay));
+    }
+  }
+}
+
+void AnalyticsCollector::reportSample(RelaySample relay) {
+  relay.timestamp = unixMillis(std::chrono::system_clock::now());
+  std::vector<SessionSample> sessions;
+  sessions.reserve(sessions_.size());
+  for (auto it = sessions_.begin(); it != sessions_.end();) {
+    sessions.push_back(it->second);
+    // A closed session is reported once more, then forgotten.
+    if (it->second.state == SessionSample::State::Closed) {
+      it = sessions_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  auto parts = buildMetricReports(
+      options_.reporter,
+      relay,
+      sessions,
+      reportSequence_,
+      options_.maxReportBytes
+  );
+  reportSequence_ += parts.size();
+  for (const auto& part : parts) {
+    enqueue(encode(part, relay.timestamp));
+  }
 }
 
 void AnalyticsCollector::lose(uint64_t count) {

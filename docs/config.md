@@ -1203,14 +1203,18 @@ $latency_ms $bytes_in $bytes_out $error_class`, with the sink's prefix up to `$e
 
 The session-level track `.session/analytics` carries analytics reports in both directions. The
 relay can serve its own reports about a session to that session's client, and it can collect the
-reports that clients send and export them itself to an OpenTelemetry collector. Everything here
-is off unless configured.
+reports that clients send and export them itself to an OpenTelemetry collector. It can also export
+its own [Metric Reports](#the-relays-metric-reports): the figures of the relay, its tracks and its
+client sessions, gathered inside the relay. Everything here is off unless configured.
 
 ```yaml
 analytics:
   serve: true
   report_interval_ms: 2000
+  sets: minimal
   collect: publish
+  metric_reports: true
+  stats_interval_ms: 5000
   session_uid: false
   otlp:
     endpoint: http://otel-collector:4318/v1/logs
@@ -1221,6 +1225,9 @@ analytics:
 |---|---|---|---|
 | `analytics.serve` | `bool` | `false` | Serve the relay's reports about each session to a client that subscribes to `.session/analytics`. See [Reports to clients](#reports-to-clients). |
 | `analytics.report_interval_ms` | `uint` | `2000` | Time between two reports to a client. At least 1000. |
+| `analytics.sets` | `string` | `minimal` | The sets in the relay's reports to a client whose own request names none: `minimal` is the `session` set, `full` adds the `transport` set. |
+| `analytics.metric_reports` | `bool` | `false` | Export the relay's own [Metric Reports](#the-relays-metric-reports). Needs `analytics.otlp`. |
+| `analytics.stats_interval_ms` | `uint` | `5000` | Time between two of the relay's Metric Reports. At least 1000. |
 | `analytics.collect` | `string` | `off` | How the relay collects clients' reports: `publish`, `subscribe` or `publish-then-subscribe`. See [Collecting clients' reports](#collecting-clients-reports). Needs `analytics.otlp`; the publish modes also need `analytics.serve`. |
 | `analytics.client_sets` | `[string]` | every client set | The sets the relay asks clients to report in the publish modes: any of `session`, `requests`, `transport`, `outbound-track`, `inbound-track`, `subscription`, `media-source`, `inbound-media`, `playback`, `environment`. |
 | `analytics.session_uid` | `bool` | `false` | Send each report's [`session_uid`](#session-id) as an attribute. Whoever has it can report in the session's name, so turn it on only for a private collector. |
@@ -1228,6 +1235,7 @@ analytics:
 | `analytics.otlp.timeout_ms` | `uint` | `5000` | Time limit for one POST, including the connection. |
 | `analytics.otlp.headers` | `map` | none | HTTP headers sent with every POST. `/config` prints their values as `<redacted>`. |
 | `analytics.otlp.ca_cert` | `string` | system trust store | A PEM CA bundle that verifies an `https://` endpoint. |
+| `analytics.otlp.compression` | `string` | `gzip` | `gzip` compresses each POST's body and sends `Content-Encoding: gzip`; `none` sends it as it is. |
 
 A change to `analytics` requires a restart.
 
@@ -1270,6 +1278,7 @@ A report is a JSON object:
 | `sets[].id` | `session:N`, where N is the access log's `session`. |
 | `state` | `established`, or `draining` in the last report before the relay's GOAWAY. |
 | `sessionUid` | The session's [`session_uid`](#session-id). |
+| `sets` | The `session` set. With `sets: full`, or when the client's own `reportRequest` names `transport` in `metricSets`, also the session's `transport` set, as in [the relay's Metric Reports](#the-relays-metric-reports); the `session` set then also has `role`, `transportId`, `version` and `startedAt`. |
 | `reportRequest` | Present while the relay [collects](#collecting-clients-reports) this client's reports: the interval it asks the client to report at and, in the publish modes, the sets (`metricSets`). `{}` in the last report before GOAWAY. |
 
 How the reports are delivered:
@@ -1315,6 +1324,8 @@ The client's `reportRequest`:
 
 - A `reportInterval` longer than `report_interval_ms` slows the relay's reports to that client. A
   shorter one is ignored.
+- `metricSets` replaces `analytics.sets` for that client: the `transport` set is sent when it is
+  named and left out when it is not. Names the relay does not have are ignored.
 - `{}` withdraws the request. A report without `reportRequest` keeps the one in effect, and a
   value that is not a JSON map is ignored.
 - A report that the rate cap drops still has its request applied. One that the size cap drops
@@ -1326,6 +1337,36 @@ When the relay sends GOAWAY:
 - It ends its own SUBSCRIBE at once.
 - It gives the client one interval, at most 2 seconds, to end its PUBLISH, then ends that PUBLISH
   itself, so the collection does not hold the draining session open.
+
+### The relay's Metric Reports
+
+With `metric_reports: true`, the relay exports a report about itself every `stats_interval_ms`,
+on wall-clock multiples of the interval. It reads the figures where they live: the counters
+behind [`/metrics`](#endpoints) and `/metrics/track`, and each client session on its own thread.
+Nothing is scraped, and nothing is done per object.
+
+| Set | ID | Members |
+|---|---|---|
+| `relay` | `relay:1` | `name` ([`relay_id`](#top-level-structure)), `software`, `startedAt`, `sessions`, `subscriptions`, `publishers`, `tracks`, `bytesReceived`, `bytesSent`, `totalCpuTime` (seconds), `cpuCapacity` (cores), `residentMemory` (bytes) |
+| `relay-track` | `relay-track:<namespace>/<track>` | `namespace`, `trackName`, `subscribers`, `objectsReceived`, `bytesReceived`, `objectsSent`, `bytesSent` |
+| `session` | `session:N` | `state` (`established`, `draining`, `closed`), `sessionUid`, `startedAt`; with a transport set also `role` (`server`), `transportId`, `version` (`draft-22`) |
+| `transport` | `transport:N` | `sessionId`, `bytesSent`, `bytesReceived`, `packetsSent`, `packetsLost`, `latestRtt`, `minRtt`, `smoothedRtt`, `rttVar` (seconds), `congestionWindow`, `bytesInFlight`, `availableBitrate` (bits per second, from the pacer) |
+
+- N is the access log's `session`. Sessions are the client sessions of draft 18 or later.
+- A member the relay cannot measure is absent, never 0. A session whose QUIC stack reports no
+  RTT has no `transport` set. picoquic gives no pacing rate, so `availableBitrate` is absent
+  there.
+- A session that ends is reported once more, with `state` `closed` and `ended: true`, then no
+  more.
+- `relay-track` sets come from the same counters as `/metrics/track`, so they need
+  [`admin.track_metrics_enabled`](#admin-server). With more tracks than
+  `admin.track_metrics_endpoint_max_limit`, the `relay` set still counts them in `tracks`, and no
+  `relay-track` set is sent.
+- No set holds a client address.
+- A report over 256 KiB goes in parts. Each part is a whole report with the same `generatedAt`:
+  the `relay` and `relay-track` sets first, and a session's sets together in one part.
+- A set's `timestamp` is when its figures were read, which for a session is up to one interval
+  before the report's `generatedAt`.
 
 ### Exported records
 
@@ -1341,6 +1382,18 @@ access log's [OTLP sinks](#otlp-sinks), so a collector finds the relay in `servi
 | `report.relay` | `false` |
 | `relay.session.id` | The relay's number for the session, the access log's `session`. |
 | `session_uid` | With `analytics.session_uid`, 16 lowercase hex digits. |
+
+A record of the relay's own Metric Reports has the same scope and event name, and:
+
+| Record field | Value |
+|---|---|
+| Time | The report's `generatedAt`. |
+| Body | The report. |
+| `report.relay` | `true` |
+| `reporter.id` | The relay's reporter ID, as in its [reports to clients](#reports-to-clients). |
+| `report.version` | `draft-00` |
+| `report.sequence` | Counts the relay's report records from 0. |
+| `report.part`, `report.parts` | Which part of a sample the record is, from 1, and how many parts the sample has. |
 
 The export runs on the relay's main thread, not on the threads that carry media. While the
 collector is slow or down, the relay holds up to 16,384 records or 32 MiB, then drops the oldest.

@@ -414,6 +414,7 @@ struct AnalyticsOtlpConfig {
   uint32_t timeoutMs{5000};
   std::map<std::string, std::string> headers; // name -> value; values are secrets
   std::string caCertFile;                     // empty = system trust store
+  bool gzip{true};
   bool operator==(const AnalyticsOtlpConfig&) const = default;
 };
 
@@ -436,6 +437,9 @@ struct AnalyticsConfig {
   std::vector<std::string> clientSets{kClientSets}; // asked of clients in the publish modes
   bool serve{false};
   uint32_t reportIntervalMs{2000};
+  bool fullSets{false}; // reports to clients carry the transport set
+  bool metricReports{false};
+  uint32_t statsIntervalMs{5000};
   std::optional<AnalyticsOtlpConfig> otlp;
   bool sessionUid{false};
   bool operator==(const AnalyticsConfig&) const = default;

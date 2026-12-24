@@ -127,11 +127,11 @@ static_assert(rfl::num_fields<MLogConfig> == 2, "MLogConfig changed — update s
 static_assert(rfl::num_fields<QLogConfig> == 2, "QLogConfig changed — update serializeLogging()");
 static_assert(rfl::num_fields<DrainConfig> == 1, "DrainConfig changed — update serializeConfig()");
 static_assert(
-    rfl::num_fields<AnalyticsConfig> == 6,
+    rfl::num_fields<AnalyticsConfig> == 9,
     "AnalyticsConfig changed — update serializeAnalytics()"
 );
 static_assert(
-    rfl::num_fields<AnalyticsOtlpConfig> == 4,
+    rfl::num_fields<AnalyticsOtlpConfig> == 5,
     "AnalyticsOtlpConfig changed — update serializeAnalytics()"
 );
 

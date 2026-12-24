@@ -6,11 +6,13 @@
 
 #include "analytics/AnalyticsCollector.h"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
 #include <folly/coro/BlockingWait.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/json.h>
 #include <folly/synchronization/Baton.h>
 #include <gtest/gtest.h>
 
@@ -245,6 +247,169 @@ TEST_F(AnalyticsCollectorTest, ReportsWaitingForTheEventBaseCountAgainstTheQueue
   ASSERT_EQ(requests.size(), 1u);
   // The loss report and the two that fit.
   EXPECT_EQ(records(requests[0]).size(), 3u);
+}
+
+TEST_F(AnalyticsCollectorTest, TheBodyIsGzippedWhenAsked) {
+  AnalyticsCollectorOptions options;
+  options.exporter.gzip = true;
+  auto collector = makeCollector(std::move(options));
+  const std::string body(4000, 'x');
+  collector->clientReport(report(body));
+  shutdown(*collector);
+
+  auto requests = otlp_.requests();
+  ASSERT_EQ(requests.size(), 1u);
+  EXPECT_EQ(records(requests[0])[0]["body"]["stringValue"], body);
+  EXPECT_EQ(otlp_.requestHeaders()[0]["content-encoding"], "gzip");
+  // The fake collector reads content-length bytes, so this is the compressed size.
+  EXPECT_LT(std::stoul(otlp_.requestHeaders()[0]["content-length"]), 1000u);
+}
+
+class MetricReportExportTest : public AnalyticsCollectorTest {
+protected:
+  std::unique_ptr<AnalyticsCollector> makeReporter(size_t maxReportBytes = 256 * 1024) {
+    AnalyticsCollectorOptions options{.flushInterval = 10ms};
+    options.reporter = ReporterInfo{
+        .reporterId = "edge-1.0a1b2c3d",
+        .name = "edge-1",
+        .software = "moqx test",
+        .startedAt = 1797790000000,
+    };
+    options.statsInterval = 100ms;
+    options.maxReportBytes = maxReportBytes;
+    options.relaySampler = [this]() -> folly::coro::Task<RelaySample> {
+      ++samples_;
+      co_return RelaySample{.sessions = 2};
+    };
+    auto collector = makeCollector(std::move(options));
+    evb_.getEventBase()->runInEventBaseThreadAndWait([&] { collector->startMetricReports(); });
+    return collector;
+  }
+
+  void stop(AnalyticsCollector& collector) {
+    folly::coro::blockingWait(
+        folly::coro::co_withExecutor(evb_.getEventBase(), collector.stopMetricReports())
+    );
+    shutdown(collector);
+  }
+
+  // Every relay report sent so far, as (record, parsed body).
+  std::vector<std::pair<folly::dynamic, folly::dynamic>> reports() {
+    std::vector<std::pair<folly::dynamic, folly::dynamic>> out;
+    for (const auto& request : otlp_.requests()) {
+      for (const auto& record : records(request)) {
+        out.emplace_back(record, folly::parseJson(record["body"]["stringValue"].asString()));
+      }
+    }
+    return out;
+  }
+
+  static SessionSample sessionSample(uint64_t id, SessionSample::State state) {
+    return SessionSample{.sessionId = id, .sessionUid = id, .draft = 22, .state = state};
+  }
+
+  static bool hasSet(const folly::dynamic& report, std::string_view id) {
+    for (const auto& set : report["sets"]) {
+      if (set["id"] == id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::atomic<int> samples_{0};
+};
+
+TEST_F(MetricReportExportTest, EachIntervalSendsOneRelayReport) {
+  auto collector = makeReporter();
+  ASSERT_TRUE(waitForRequests(2));
+  stop(*collector);
+
+  auto sent = reports();
+  ASSERT_GE(sent.size(), 2u);
+  for (size_t i = 0; i < sent.size(); ++i) {
+    const auto& [record, body] = sent[i];
+    EXPECT_EQ(record["eventName"], "moq.metric_report");
+    const auto& attributes = record["attributes"];
+    using logging::test::requireOtlpAttribute;
+    EXPECT_EQ(requireOtlpAttribute(attributes, "reporter.id")["stringValue"], "edge-1.0a1b2c3d");
+    EXPECT_EQ(requireOtlpAttribute(attributes, "report.relay")["boolValue"], true);
+    EXPECT_EQ(requireOtlpAttribute(attributes, "report.version")["stringValue"], "draft-00");
+    EXPECT_EQ(requireOtlpAttribute(attributes, "report.sequence")["intValue"], std::to_string(i));
+    EXPECT_EQ(requireOtlpAttribute(attributes, "report.part")["intValue"], "1");
+    EXPECT_EQ(requireOtlpAttribute(attributes, "report.parts")["intValue"], "1");
+    EXPECT_EQ(body["sequence"], i);
+    EXPECT_EQ(body["sets"][0]["type"], "relay");
+    EXPECT_EQ(body["sets"][0]["sessions"], 2);
+    // The record's time is the report's.
+    EXPECT_EQ(record["timeUnixNano"], body["generatedAt"].asString() + "000000");
+    // Samples fall on wall-clock multiples of the interval, give or take the timer.
+    const auto offset = body["generatedAt"].asInt() % 100;
+    EXPECT_TRUE(offset < 40 || offset > 60) << offset;
+  }
+  EXPECT_EQ(collector->lost(), 0u);
+}
+
+TEST_F(MetricReportExportTest, ASessionIsReportedUntilItClosesAndThenOnceMore) {
+  auto collector = makeReporter();
+  collector->sessionSamples({sessionSample(7, SessionSample::State::Established)});
+  ASSERT_TRUE(waitForRequests(2));
+  collector->sessionSamples({sessionSample(7, SessionSample::State::Closed)});
+  const auto before = otlp_.requests().size();
+  ASSERT_TRUE(waitForRequests(before + 3));
+  stop(*collector);
+
+  int open = 0;
+  int ended = 0;
+  bool afterEnd = false;
+  for (const auto& [record, body] : reports()) {
+    if (!hasSet(body, "session:7")) {
+      afterEnd = afterEnd || ended > 0;
+      continue;
+    }
+    EXPECT_FALSE(afterEnd) << "the session came back after its last report";
+    for (const auto& set : body["sets"]) {
+      if (set["id"] == "session:7") {
+        ++(set.count("ended") ? ended : open);
+      }
+    }
+  }
+  EXPECT_GE(open, 1);
+  EXPECT_EQ(ended, 1);
+  EXPECT_TRUE(afterEnd);
+}
+
+TEST_F(MetricReportExportTest, ALargeSampleIsSeveralRecords) {
+  auto collector = makeReporter(/*maxReportBytes=*/600);
+  std::vector<SessionSample> sessions;
+  for (uint64_t id = 1; id <= 10; ++id) {
+    sessions.push_back(sessionSample(id, SessionSample::State::Established));
+  }
+  collector->sessionSamples(std::move(sessions));
+  ASSERT_TRUE(waitForRequests(1));
+  stop(*collector);
+
+  // The parts of the first sample that had the sessions.
+  for (const auto& [record, body] : reports()) {
+    using logging::test::requireOtlpAttribute;
+    const auto parts = requireOtlpAttribute(record["attributes"], "report.parts")["intValue"];
+    if (parts == "1") {
+      continue;
+    }
+    EXPECT_GT(std::stoi(parts.asString()), 1);
+    EXPECT_LE(record["body"]["stringValue"].asString().size(), 600u);
+    return;
+  }
+  FAIL() << "no sample was sent in parts";
+}
+
+TEST_F(MetricReportExportTest, StoppingEndsTheSamples) {
+  auto collector = makeReporter();
+  ASSERT_TRUE(waitForRequests(1));
+  stop(*collector);
+  const int taken = samples_;
+  std::this_thread::sleep_for(300ms);
+  EXPECT_EQ(samples_, taken);
 }
 
 TEST_F(AnalyticsCollectorTest, AReportAfterShutdownIsDropped) {

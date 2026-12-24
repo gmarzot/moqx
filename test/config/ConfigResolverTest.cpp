@@ -3762,6 +3762,44 @@ TEST(ResolveConfig, AnalyticsCollectNeedsAnOtlpEndpoint) {
   EXPECT_THAT(result.error(), HasSubstr("analytics.collect needs analytics.otlp"));
 }
 
+TEST(ResolveConfig, AnalyticsMetricReports) {
+  auto parsed = withAnalytics(std::nullopt, /*otlp=*/true);
+  auto result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.analytics->metricReports);
+  EXPECT_EQ(result.value().config.analytics->statsIntervalMs, 5000u);
+  EXPECT_FALSE(result.value().config.analytics->fullSets);
+  EXPECT_TRUE(result.value().config.analytics->otlp->gzip);
+
+  parsed.analytics.value()->metric_reports = std::optional<bool>{true};
+  parsed.analytics.value()->stats_interval_ms = std::optional<uint32_t>{1000};
+  parsed.analytics.value()->sets = std::optional<std::string>{"full"};
+  parsed.analytics.value()->otlp.value()->compression = std::optional<std::string>{"none"};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.analytics->metricReports);
+  EXPECT_EQ(result.value().config.analytics->statsIntervalMs, 1000u);
+  EXPECT_TRUE(result.value().config.analytics->fullSets);
+  EXPECT_FALSE(result.value().config.analytics->otlp->gzip);
+
+  parsed.analytics.value()->stats_interval_ms = std::optional<uint32_t>{999};
+  parsed.analytics.value()->sets = std::optional<std::string>{"all"};
+  parsed.analytics.value()->otlp.value()->compression = std::optional<std::string>{"zstd"};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.stats_interval_ms must be >= 1000"));
+  EXPECT_THAT(result.error(), HasSubstr("analytics.sets must be"));
+  EXPECT_THAT(result.error(), HasSubstr("otlp.compression must be"));
+}
+
+TEST(ResolveConfig, AnalyticsMetricReportsNeedAnOtlpEndpoint) {
+  auto parsed = withAnalytics(std::nullopt, /*otlp=*/false);
+  parsed.analytics.value()->metric_reports = std::optional<bool>{true};
+  auto result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.metric_reports needs analytics.otlp"));
+}
+
 TEST(ResolveConfig, AnalyticsPublishModesNeedServe) {
   for (const char* mode : {"publish", "publish-then-subscribe"}) {
     auto parsed = withAnalytics(std::string(mode), /*otlp=*/true);

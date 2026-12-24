@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 
 #include <folly/CancellationToken.h>
 #include <folly/Expected.h>
+#include <folly/container/F14Map.h>
 #include <folly/coro/Baton.h>
 #include <folly/coro/Task.h>
 #include <folly/io/async/EventBase.h>
@@ -46,6 +48,15 @@ struct AnalyticsCollectorOptions {
   std::chrono::milliseconds retryLimit{std::chrono::minutes(5)};
   // The least time between two reports of lost records.
   std::chrono::milliseconds dropReportInterval{std::chrono::minutes(1)};
+
+  // The relay's own Metric Reports, one sample every statsInterval on wall-clock multiples of
+  // it. Off without relaySampler.
+  ReporterInfo reporter;
+  std::chrono::milliseconds statsInterval{5000};
+  // Reads the relay-wide figures. Runs on the EventBase, and may hop to other threads.
+  std::function<folly::coro::Task<RelaySample>()> relaySampler;
+  // A sample larger than this goes in parts.
+  size_t maxReportBytes{256 * 1024};
 };
 
 // Exports what the relay collects as OTLP log records in scope `moq.analytics`. The I/O threads
@@ -63,6 +74,13 @@ public:
 
   // Any thread.
   void clientReport(ClientReport report) override;
+  void sessionSamples(std::vector<SessionSample> samples) override;
+
+  // Begins the relay's Metric Reports. Runs on the EventBase.
+  void startMetricReports();
+  // Ends them, and completes once no sample is being read. Runs on the EventBase, before the
+  // threads that relaySampler reads stop.
+  folly::coro::Task<void> stopMetricReports();
 
   // Sends what is queued, one attempt per batch, for up to limit, then closes the connection.
   // Later records are dropped. Runs on the EventBase, once no other thread calls the collector.
@@ -79,6 +97,10 @@ private:
   );
 
   std::string encode(const ClientReport& report) const;
+  std::string encode(const MetricReportPart& part, uint64_t generatedAt) const;
+  folly::coro::Task<void> metricReportLoop();
+  // Builds and queues one sample's reports.
+  void reportSample(RelaySample relay);
   void enqueue(std::string record);
   void lose(uint64_t count);
   folly::coro::Task<void> sendLoop();
@@ -123,6 +145,14 @@ private:
   bool shuttingDown_{false};
   std::chrono::steady_clock::time_point shutdownDeadline_;
   bool closed_{false};
+
+  // The latest sample of each session, by session number.
+  folly::F14FastMap<uint64_t, SessionSample> sessions_;
+  uint64_t reportSequence_{0};
+  bool reporting_{false};
+  // Posted when metricReportLoop() ends.
+  folly::coro::Baton reportingDone_;
+  folly::CancellationSource reportingStop_;
 };
 
 } // namespace openmoq::moqx::analytics

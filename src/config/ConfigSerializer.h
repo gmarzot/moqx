@@ -339,6 +339,7 @@ inline void serializeAnalytics(ConfigSink& s, const AnalyticsConfig& a) {
     }
     s.endObject();
     s.stringField("ca_cert", a.otlp->caCertFile);
+    s.stringField("compression", a.otlp->gzip ? "gzip" : "none");
     s.endObject();
   } else {
     s.nullField("otlp");
@@ -346,6 +347,9 @@ inline void serializeAnalytics(ConfigSink& s, const AnalyticsConfig& a) {
   s.boolField("session_uid", a.sessionUid);
   s.boolField("serve", a.serve);
   s.uintField("report_interval_ms", a.reportIntervalMs);
+  s.stringField("sets", a.fullSets ? "full" : "minimal");
+  s.boolField("metric_reports", a.metricReports);
+  s.uintField("stats_interval_ms", a.statsIntervalMs);
   s.endObject();
 }
 
