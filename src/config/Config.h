@@ -409,6 +409,38 @@ struct DrainConfig {
   bool operator==(const DrainConfig&) const = default;
 };
 
+struct AnalyticsOtlpConfig {
+  std::string endpoint;
+  uint32_t timeoutMs{5000};
+  std::map<std::string, std::string> headers; // name -> value; values are secrets
+  std::string caCertFile;                     // empty = system trust store
+  bool operator==(const AnalyticsOtlpConfig&) const = default;
+};
+
+struct AnalyticsConfig {
+  enum class Collect { Off, Publish, Subscribe, PublishThenSubscribe };
+  // The sets a client can report.
+  static inline const std::vector<std::string> kClientSets{
+      "session",
+      "requests",
+      "transport",
+      "outbound-track",
+      "inbound-track",
+      "subscription",
+      "media-source",
+      "inbound-media",
+      "playback",
+      "environment"
+  };
+  Collect collect{Collect::Off};
+  std::vector<std::string> clientSets{kClientSets}; // asked of clients in the publish modes
+  bool serve{false};
+  uint32_t reportIntervalMs{2000};
+  std::optional<AnalyticsOtlpConfig> otlp;
+  bool sessionUid{false};
+  bool operator==(const AnalyticsConfig&) const = default;
+};
+
 struct Config {
   std::vector<ListenerConfig> listeners;
   folly::F14FastMap<std::string, ServiceConfig> services;
@@ -422,6 +454,7 @@ struct Config {
   std::optional<ClusterConfig> cluster; // unset when MoQ Cluster is disabled
   std::optional<FabricConfig> fabric;   // set when the fabric block selects moq-fabric
   DrainConfig drain;
+  std::optional<AnalyticsConfig> analytics;
 };
 
 } // namespace openmoq::moqx::config

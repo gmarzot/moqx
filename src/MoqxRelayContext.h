@@ -12,6 +12,8 @@
 #include "MoqxRelay.h"
 #include "ServiceMatcher.h"
 #include "UpstreamProvider.h"
+#include "analytics/ClientReportCollection.h"
+#include "analytics/SessionReports.h"
 #include "auth/Auth.h"
 #include "config/Config.h"
 #include "fabric/FabricStatus.h"
@@ -44,6 +46,10 @@ class AccessLogSessionContext;
 } // namespace logging
 
 class FabricCore;
+
+namespace analytics {
+class AnalyticsSink;
+}
 
 // Visitor interface for the top-level relay context state dump.
 // onServiceBegin returns the RelayStateVisitor to use for that service's relay.
@@ -246,6 +252,22 @@ public:
   // Must run before any listener accepts sessions.
   void setAccessLog(std::shared_ptr<logging::AccessLog> accessLog);
 
+  // Collects the reports of each client on draft 18 or later into sink, which must outlive every
+  // session. Must run before any listener accepts sessions.
+  void setClientReportSink(
+      analytics::AnalyticsSink* sink,
+      analytics::ClientReportSettings settings = {}
+  ) {
+    clientReportSink_ = sink;
+    clientReportSettings_ = std::move(settings);
+  }
+
+  // Serves `.session/analytics` to each client on draft 18 or later. Must run before any listener
+  // accepts sessions.
+  void setSessionReports(analytics::SessionReportSettings settings) {
+    sessionReports_ = std::move(settings);
+  }
+
   // Must run after setStatsRegistry and before any listener accepts sessions.
   // initTrackStats=false skips per-track counting entirely, leaving the
   // data-path filters uninstalled rather than installed-and-ignored.
@@ -374,6 +396,11 @@ private:
   std::vector<folly::EventBase*> ioEvbs_;
   bool trackStats_{false};
   std::shared_ptr<logging::AccessLog> accessLog_;
+  // Null when the relay does not collect clients' reports.
+  analytics::AnalyticsSink* clientReportSink_{nullptr};
+  analytics::ClientReportSettings clientReportSettings_;
+  // Unset when the relay does not serve `.session/analytics`.
+  std::optional<analytics::SessionReportSettings> sessionReports_;
 };
 
 } // namespace openmoq::moqx

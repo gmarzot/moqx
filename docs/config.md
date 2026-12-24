@@ -64,6 +64,9 @@ admin:                     # optional; omit to disable the admin server
 
 drain:                     # optional; see Draining
   { ... }
+
+analytics:                 # optional; see Analytics
+  { ... }
 ```
 
 **Duplicate keys** in any YAML mapping (two map-form listeners or two services
@@ -1193,6 +1196,161 @@ $latency_ms $bytes_in $bytes_out $error_class`, with the sink's prefix up to `$e
 | Field | Lifecycle |
 |---|---|
 | `logging.access_log`, `access_log`, `admin.access_log` | Static — requires restart |
+
+---
+
+## Analytics
+
+The session-level track `.session/analytics` carries analytics reports in both directions. The
+relay can serve its own reports about a session to that session's client, and it can collect the
+reports that clients send and export them itself to an OpenTelemetry collector. Everything here
+is off unless configured.
+
+```yaml
+analytics:
+  serve: true
+  report_interval_ms: 2000
+  collect: publish
+  session_uid: false
+  otlp:
+    endpoint: http://otel-collector:4318/v1/logs
+    headers: { authorization: "Bearer <token>" }
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `analytics.serve` | `bool` | `false` | Serve the relay's reports about each session to a client that subscribes to `.session/analytics`. See [Reports to clients](#reports-to-clients). |
+| `analytics.report_interval_ms` | `uint` | `2000` | Time between two reports to a client. At least 1000. |
+| `analytics.collect` | `string` | `off` | How the relay collects clients' reports: `publish`, `subscribe` or `publish-then-subscribe`. See [Collecting clients' reports](#collecting-clients-reports). Needs `analytics.otlp`; the publish modes also need `analytics.serve`. |
+| `analytics.client_sets` | `[string]` | every client set | The sets the relay asks clients to report in the publish modes: any of `session`, `requests`, `transport`, `outbound-track`, `inbound-track`, `subscription`, `media-source`, `inbound-media`, `playback`, `environment`. |
+| `analytics.session_uid` | `bool` | `false` | Send each report's [`session_uid`](#session-id) as an attribute. Whoever has it can report in the session's name, so turn it on only for a private collector. |
+| `analytics.otlp.endpoint` | `string` | required | An OTLP/HTTP logs endpoint, `http://` or `https://`. |
+| `analytics.otlp.timeout_ms` | `uint` | `5000` | Time limit for one POST, including the connection. |
+| `analytics.otlp.headers` | `map` | none | HTTP headers sent with every POST. `/config` prints their values as `<redacted>`. |
+| `analytics.otlp.ca_cert` | `string` | system trust store | A PEM CA bundle that verifies an `https://` endpoint. |
+
+A change to `analytics` requires a restart.
+
+### Session-level tracks
+
+Tracks in a namespace whose first element is `.session` belong to one session. The relay does not
+route, cache or list them, whether or not `analytics` is configured:
+
+- A client's SUBSCRIBE, FETCH or TRACK_STATUS for one is answered with `DOES_NOT_EXIST`. The one
+  exception is a SUBSCRIBE to `.session/analytics` when the relay [serves it](#reports-to-clients).
+- A client's SUBSCRIBE_NAMESPACE or SUBSCRIBE_TRACKS for a prefix in such a namespace is answered
+  with `DOES_NOT_EXIST`.
+- A client's PUBLISH or PUBLISH_NAMESPACE of one is refused with `UNINTERESTED`.
+
+This applies to client sessions. Upstream and moq-fabric links are not filtered.
+
+The session goes on after either.
+
+### Reports to clients
+
+With `serve: true`, a client on draft 18 or later can subscribe to `.session/analytics`, and gets
+one report about its own session per `report_interval_ms`. With authorization on, the client's
+token must permit the SUBSCRIBE, as for any track. On draft 16 the track does not exist.
+
+A report is a JSON object:
+
+```json
+{"version":"draft-00","reporter":{"id":"edge-1.3f9a2b7c","relay":true},
+ "generatedAt":1797800000000,"sequence":4,
+ "sets":[{"type":"session","id":"session:812","timestamp":1797800000000,
+          "state":"established","sessionUid":"0123456789abcdef"}],
+ "reportRequest":{"reportInterval":2000}}
+```
+
+| Member | Value |
+|---|---|
+| `reporter.id` | [`relay_id`](#top-level-structure), with every character other than letters, digits, `.`, `_` and `-` as `_`, then `.` and 8 hex digits that are random at each start. |
+| `generatedAt`, `timestamp` | Milliseconds since the epoch. |
+| `sequence` | Counts the reports of one subscription from 0. |
+| `sets[].id` | `session:N`, where N is the access log's `session`. |
+| `state` | `established`, or `draining` in the last report before the relay's GOAWAY. |
+| `sessionUid` | The session's [`session_uid`](#session-id). |
+| `reportRequest` | Present while the relay [collects](#collecting-clients-reports) this client's reports: the interval it asks the client to report at and, in the publish modes, the sets (`metricSets`). `{}` in the last report before GOAWAY. |
+
+How the reports are delivered:
+
+- The reports of a subscription are the objects of one group on one stream, with Object IDs
+  counting up from 0. The Group ID is the `generatedAt` of the group's first report.
+- A subscription that is paused (Forward State 0) gets no reports. Its group ends, and the first
+  report after it resumes starts a new group on a new stream. A failed write also starts a new
+  group. Nothing is sent again.
+- The first report follows the SUBSCRIBE at once, and the second comes within one interval, so
+  that sessions that subscribed together do not report together.
+- Reports have publisher priority 255, the lowest. While a report is still waiting to be written
+  to the stream, the next one is skipped.
+- A session has one subscription to the track at a time; a second gets `DUPLICATE_SUBSCRIPTION`.
+- When the relay sends GOAWAY, it sends a last report with `state` `draining` and ends the track
+  with PUBLISH_DONE (`GOING_AWAY`), so the subscription does not hold the session open.
+
+### Collecting clients' reports
+
+The relay collects from client sessions of draft 18 or later. It does not ask relay peers or
+upstreams, and it does not ask draft 16 sessions. A session's reports come by the client's
+PUBLISH or by the relay's SUBSCRIBE, never both.
+
+| `collect` | How |
+|---|---|
+| `publish` | The relay's [reports to the client](#reports-to-clients) carry a `reportRequest` with the sets of `client_sets` and the interval. A client that follows it PUBLISHes `.session/analytics`, and the relay accepts that PUBLISH. |
+| `subscribe` | The relay sends the client a SUBSCRIBE for `.session/analytics` once SETUP completes. A client's PUBLISH of the track is refused. |
+| `publish-then-subscribe` | As `publish`. To a client that has not PUBLISHed two intervals after SETUP, the relay sends a SUBSCRIBE. A PUBLISH that comes later takes over, and the relay ends its SUBSCRIBE. |
+
+The interval the relay asks for is `report_interval_ms`.
+
+- A session has one PUBLISH of the track at a time; a second gets `DUPLICATE_SUBSCRIPTION`. After
+  the client ends its PUBLISH, it may PUBLISH again.
+- A client that refuses the relay's SUBSCRIBE, or ends it, is not asked again on that session.
+- On a PUBLISH, the relay takes up to 4 reports back to back, then one per half the interval it
+  asked for. The rest are dropped and counted.
+- An object over 256 KiB is dropped and counted; the first one on a session is logged. So is an
+  object that would take the session's unfinished objects, over all its streams, past 1 MiB.
+- Of a report, the relay reads only its `reportRequest`, the client's own request to the relay.
+  It does not change the report.
+
+The client's `reportRequest`:
+
+- A `reportInterval` longer than `report_interval_ms` slows the relay's reports to that client. A
+  shorter one is ignored.
+- `{}` withdraws the request. A report without `reportRequest` keeps the one in effect, and a
+  value that is not a JSON map is ignored.
+- A report that the rate cap drops still has its request applied. One that the size cap drops
+  does not.
+
+When the relay sends GOAWAY:
+
+- Its last report carries `reportRequest: {}`, which asks the client to stop reporting.
+- It ends its own SUBSCRIBE at once.
+- It gives the client one interval, at most 2 seconds, to end its PUBLISH, then ends that PUBLISH
+  itself, so the collection does not hold the draining session open.
+
+### Exported records
+
+Each report object is one OTLP log record. The records carry the same resource attributes as the
+access log's [OTLP sinks](#otlp-sinks), so a collector finds the relay in `service.instance.id`.
+
+| Record field | Value |
+|---|---|
+| Scope | `moq.analytics` |
+| Event name | `moq.metric_report` |
+| Time | When the report arrived. |
+| Body | The report as received. A byte that is not valid UTF-8 is written as `\xHH`. |
+| `report.relay` | `false` |
+| `relay.session.id` | The relay's number for the session, the access log's `session`. |
+| `session_uid` | With `analytics.session_uid`, 16 lowercase hex digits. |
+
+The export runs on the relay's main thread, not on the threads that carry media. While the
+collector is slow or down, the relay holds up to 16,384 records or 32 MiB, then drops the oldest.
+
+- Records go in batches of up to 256, one second after the first is queued.
+- A batch is sent again after a timeout, a connection error or a 429, 502, 503 or 504, for up to
+  5 minutes. Any other error drops it.
+- Lost records are counted in a `LOG_DROPPED` record with a `dropped` attribute, and in a warning
+  in the relay's log, at most once a minute.
+- On exit the relay sends what it holds for up to 2 seconds. Nothing is kept on disk.
 
 ---
 

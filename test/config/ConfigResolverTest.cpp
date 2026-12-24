@@ -3699,5 +3699,122 @@ TEST(ResolveConfig, DrainTimeoutBound) {
   }
 }
 
+ParsedConfig withAnalytics(std::optional<std::string> collect, bool otlp) {
+  auto cfg = makeMinimalInsecureConfig();
+  ParsedAnalyticsConfig analytics;
+  analytics.collect = std::move(collect);
+  if (otlp) {
+    ParsedAnalyticsOtlpConfig output;
+    output.endpoint = std::string("http://collector:4318/v1/logs");
+    analytics.otlp = std::optional<ParsedAnalyticsOtlpConfig>{std::move(output)};
+  }
+  cfg.analytics = std::optional<ParsedAnalyticsConfig>{std::move(analytics)};
+  return cfg;
+}
+
+TEST(ResolveConfig, AnalyticsIsOffByDefault) {
+  auto result = resolveConfig(makeMinimalInsecureConfig());
+  ASSERT_TRUE(result.hasValue());
+  EXPECT_FALSE(result.value().config.analytics.has_value());
+
+  result = resolveConfig(withAnalytics(std::nullopt, /*otlp=*/true));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  const auto& analytics = *result.value().config.analytics;
+  EXPECT_EQ(analytics.collect, AnalyticsConfig::Collect::Off);
+  EXPECT_FALSE(analytics.sessionUid);
+  ASSERT_TRUE(analytics.otlp.has_value());
+  EXPECT_EQ(analytics.otlp->endpoint, "http://collector:4318/v1/logs");
+  EXPECT_EQ(analytics.otlp->timeoutMs, 5000u);
+}
+
+TEST(ResolveConfig, AnalyticsCollectBySubscribe) {
+  auto parsed = withAnalytics(std::string("subscribe"), /*otlp=*/true);
+  parsed.analytics.value()->session_uid = std::optional<bool>{true};
+  auto result = resolveConfig(std::move(parsed));
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_EQ(result.value().config.analytics->collect, AnalyticsConfig::Collect::Subscribe);
+  EXPECT_TRUE(result.value().config.analytics->sessionUid);
+}
+
+TEST(ResolveConfig, AnalyticsServeNeedsNoOtlpEndpoint) {
+  auto parsed = withAnalytics(std::nullopt, /*otlp=*/false);
+  auto result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_FALSE(result.value().config.analytics->serve);
+  EXPECT_EQ(result.value().config.analytics->reportIntervalMs, 2000u);
+
+  parsed.analytics.value()->serve = std::optional<bool>{true};
+  parsed.analytics.value()->report_interval_ms = std::optional<uint32_t>{5000};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_TRUE(result.value().config.analytics->serve);
+  EXPECT_EQ(result.value().config.analytics->reportIntervalMs, 5000u);
+
+  parsed.analytics.value()->report_interval_ms = std::optional<uint32_t>{999};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.report_interval_ms must be >= 1000"));
+}
+
+TEST(ResolveConfig, AnalyticsCollectNeedsAnOtlpEndpoint) {
+  auto result = resolveConfig(withAnalytics(std::string("subscribe"), /*otlp=*/false));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.collect needs analytics.otlp"));
+}
+
+TEST(ResolveConfig, AnalyticsPublishModesNeedServe) {
+  for (const char* mode : {"publish", "publish-then-subscribe"}) {
+    auto parsed = withAnalytics(std::string(mode), /*otlp=*/true);
+    auto result = resolveConfig(parsed);
+    ASSERT_TRUE(result.hasError()) << mode;
+    EXPECT_THAT(result.error(), HasSubstr("needs analytics.serve"));
+
+    parsed.analytics.value()->serve = std::optional<bool>{true};
+    result = resolveConfig(parsed);
+    ASSERT_TRUE(result.hasValue()) << result.error();
+    EXPECT_EQ(result.value().config.analytics->clientSets, AnalyticsConfig::kClientSets);
+  }
+  auto result = resolveConfig(withAnalytics(std::string("publish"), /*otlp=*/true));
+  ASSERT_TRUE(result.hasError());
+}
+
+TEST(ResolveConfig, AnalyticsClientSetsAreChecked) {
+  auto parsed = withAnalytics(std::string("subscribe"), /*otlp=*/true);
+  parsed.analytics.value()->client_sets =
+      std::optional<std::vector<std::string>>{std::vector<std::string>{"session", "playback"}};
+  auto result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasValue()) << result.error();
+  EXPECT_THAT(result.value().config.analytics->clientSets, ElementsAre("session", "playback"));
+
+  parsed.analytics.value()->client_sets =
+      std::optional<std::vector<std::string>>{std::vector<std::string>{"sesion"}};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("unknown set 'sesion'"));
+
+  parsed.analytics.value()->client_sets =
+      std::optional<std::vector<std::string>>{std::vector<std::string>{}};
+  result = resolveConfig(parsed);
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.client_sets must name a set"));
+}
+
+TEST(ResolveConfig, AnalyticsRejectsAnUnknownCollectMode) {
+  auto result = resolveConfig(withAnalytics(std::string("push"), /*otlp=*/true));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics.collect must be"));
+}
+
+TEST(ResolveConfig, AnalyticsValidatesTheOtlpOutput) {
+  auto parsed = withAnalytics(std::string("subscribe"), /*otlp=*/true);
+  auto& otlp = *parsed.analytics.value()->otlp.value();
+  otlp.endpoint = std::string("collector:4318");
+  otlp.timeout_ms = std::optional<uint32_t>{0};
+  auto result = resolveConfig(std::move(parsed));
+  ASSERT_TRUE(result.hasError());
+  EXPECT_THAT(result.error(), HasSubstr("analytics: otlp.endpoint must be"));
+  EXPECT_THAT(result.error(), HasSubstr("analytics: otlp.timeout_ms must be >= 1"));
+}
+
 } // namespace
 } // namespace openmoq::moqx::config
