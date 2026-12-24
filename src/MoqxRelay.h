@@ -448,7 +448,7 @@ private:
       moxygen::Subscriber& publishTo,
       const Participant& subscriber,
       std::shared_ptr<moxygen::MoQForwarder> forwarder,
-      bool forward,
+      const PublishSettings& settings,
       bool pinned
   );
 
@@ -473,7 +473,7 @@ private:
   bool addSubscriberAndPublish(
       const Participant& subscriber,
       const ForwarderRef& publisherRef,
-      bool forward,
+      const PublishSettings& settings,
       bool pinned
   );
 
@@ -490,7 +490,7 @@ private:
       Participant::OnExecutor onExecutor,
       Participant subscriber,
       TrackRef track,
-      bool forward,
+      PublishSettings settings,
       bool pinned
   );
 
@@ -616,6 +616,8 @@ private:
       bool active{false}; // the track matches activeTracks_
     };
     std::optional<FirstSubscriberSetup> firstSetup;
+    // Set when joining a subscription that already exists.
+    ForwarderId joinedForwarder;
   };
 
   folly::coro::Task<StatefulSubscribeResult> joinOrPrepareUpstreamSubscription(

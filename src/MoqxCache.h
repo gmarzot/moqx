@@ -17,6 +17,7 @@
 #include <moxygen/MoQFramer.h>
 #include <moxygen/Publisher.h>
 #include <moxygen/util/LocationIntervalSet.h>
+#include <vector>
 
 namespace openmoq::moqx {
 
@@ -216,6 +217,7 @@ public:
     bool complete{false};
     bool forwardingPreferenceIsDatagram{false};
     TimePoint cachedAt;
+    uint32_t receivers{0}; // Subscription subgroups still writing this object
   };
 
 private:
@@ -248,6 +250,16 @@ private:
     // Used by evictForByteLimitIfNeeded().
     folly::Optional<std::list<std::pair<moxygen::FullTrackName, uint64_t>>::iterator>
         globalLruIter_;
+    // Fetches waiting for an object with receivers. notifyArrival() posts them
+    // when such an object completes or loses a receiver.
+    std::vector<folly::coro::Baton*> arrivalWaiters;
+
+    void notifyArrival() {
+      for (auto* waiter : arrivalWaiters) {
+        waiter->post();
+      }
+      arrivalWaiters.clear();
+    }
 
     folly::Expected<folly::Unit, moxygen::MoQPublishError> cacheObject(
         CacheTrack& track,
@@ -260,7 +272,7 @@ private:
         bool complete,
         bool forwardingPreferenceIsDatagram,
         TimePoint now,
-        uint64_t offset = 0
+        std::optional<uint64_t> continueAt = std::nullopt
     );
 
     // Ends the group at lastObjectID, so later objects in it are gaps. Fails
@@ -478,6 +490,12 @@ private:
   // Caller (fetchImpl) is responsible for gap-skipping via FetchRangeIterator.
   CacheEntry* getCachedObjectMaybe(CacheTrack& track, moxygen::AbsoluteLocation obj, TimePoint now);
 
+  bool isExpired(const CacheTrack& track, const CacheEntry& entry, TimePoint now) const;
+
+  // The group of loc while a subscription is writing an unexpired object there.
+  std::shared_ptr<CacheGroup>
+  findReceivingGroup(const CacheTrack& track, moxygen::AbsoluteLocation loc, TimePoint now) const;
+
   folly::coro::Task<moxygen::Publisher::FetchResult> fetchImpl(
       std::shared_ptr<FetchHandle> fetchHandle,
       moxygen::Fetch fetch,
@@ -561,8 +579,8 @@ private:
   bool evictForByteLimitIfNeeded();
 
   // Wraps cacheObject() + byte accounting + eviction check + lastWrite update.
-  // offset > 0 continues a chunked object; only bytes past the cached ones are
-  // written. complete means this chunk ends the writer's copy.
+  // continueAt is a later chunk's payload offset. Such a chunk keeps the cached extensions.
+  // Only bytes past the cached ones are written. complete means this chunk ends the copy.
   folly::Expected<folly::Unit, moxygen::MoQPublishError> cacheObjectAndUpdateBytes(
       CacheGroup& group,
       CacheTrack& track,
@@ -575,7 +593,7 @@ private:
       bool complete,
       bool forwardingPreferenceIsDatagram,
       TimePoint now,
-      uint64_t offset = 0
+      std::optional<uint64_t> continueAt = std::nullopt
   );
 };
 
